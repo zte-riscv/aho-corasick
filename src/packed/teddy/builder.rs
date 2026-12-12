@@ -303,13 +303,85 @@ impl Builder {
                 }
             }
         }
+        #[cfg(all(
+            target_arch = "riscv64",
+            riscv_v,
+            target_endian = "little"
+        ))]
+        {
+            use self::riscv64::SlimRvv;
+
+            let mask_len = core::cmp::min(4, patterns.minimum_len());
+            if self.only_256bit == Some(true) {
+                debug!(
+                    "skipping Teddy because 256-bits were demanded \
+                     but unavailable"
+                );
+                return None;
+            }
+            if self.only_fat == Some(true) {
+                debug!(
+                    "skipping Teddy because fat was demanded but unavailable"
+                );
+            }
+            // Like aarch64, we only have 128-bit "slim" Teddy (no fat
+            // variant), so be careful not to allow too many patterns as it
+            // might overwhelm Teddy. As the mask length goes up, the more
+            // patterns we can handle because the mask length results in
+            // fewer candidates generated.
+            //
+            // The limits and what happens when one is exceeded are the
+            // same as for aarch64 above: the limit is only logged, Teddy
+            // is still built, and there is no limit for a mask length of 4.
+            match mask_len {
+                1 => {
+                    if patlimit && patterns.len() > 16 {
+                        debug!(
+                            "skipping Teddy (mask len: 1) because there are \
+                             too many patterns",
+                        );
+                    }
+                    debug!("Teddy choice: 128-bit slim, 1 byte");
+                    SlimRvv::<1>::new(&patterns)
+                }
+                2 => {
+                    if patlimit && patterns.len() > 32 {
+                        debug!(
+                            "skipping Teddy (mask len: 2) because there are \
+                             too many patterns",
+                        );
+                    }
+                    debug!("Teddy choice: 128-bit slim, 2 bytes");
+                    SlimRvv::<2>::new(&patterns)
+                }
+                3 => {
+                    if patlimit && patterns.len() > 48 {
+                        debug!(
+                            "skipping Teddy (mask len: 3) because there are \
+                             too many patterns",
+                        );
+                    }
+                    debug!("Teddy choice: 128-bit slim, 3 bytes");
+                    SlimRvv::<3>::new(&patterns)
+                }
+                4 => {
+                    debug!("Teddy choice: 128-bit slim, 4 bytes");
+                    SlimRvv::<4>::new(&patterns)
+                }
+                _ => {
+                    debug!("no supported Teddy configuration found");
+                    None
+                }
+            }
+        }
         #[cfg(not(any(
             all(target_arch = "x86_64", target_feature = "sse2"),
             all(
                 target_arch = "aarch64",
                 target_feature = "neon",
                 target_endian = "little"
-            )
+            ),
+            all(target_arch = "riscv64", riscv_v, target_endian = "little")
         )))]
         {
             None
@@ -789,4 +861,243 @@ mod aarch64 {
     slim_neon!(2);
     slim_neon!(3);
     slim_neon!(4);
+}
+
+#[cfg(all(target_arch = "riscv64", riscv_v, target_endian = "little"))]
+mod riscv64 {
+    use alloc::sync::Arc;
+
+    use crate::packed::{
+        ext::Pointer,
+        pattern::Patterns,
+        teddy::generic::{self, Match},
+        vector::riscv64_rvv::{self, V128},
+    };
+
+    use super::{Searcher, SearcherT};
+
+    #[derive(Clone, Debug)]
+    pub(super) struct SlimRvv<const BYTES: usize> {
+        slim128: generic::Slim<V128, BYTES>,
+    }
+
+    // Defines SlimRvv wrapper functions for 1, 2, 3 and 4 bytes.
+    macro_rules! slim_rvv {
+        ($len:expr) => {
+            impl SlimRvv<$len> {
+                /// Creates a new searcher using "slim" Teddy with 128-bit
+                /// vectors. Construction requires that the V extension was
+                /// enabled at compile time (which is what the `cfg` on this
+                /// module guarantees). No runtime probe is performed, mirroring
+                /// the aarch64/NEON strategy: it is the responsibility of the
+                /// caller (the build config) to only enable `+v` for targets
+                /// that support it.
+                pub(super) fn new(
+                    patterns: &Arc<Patterns>,
+                ) -> Option<Searcher> {
+                    Some(unsafe { SlimRvv::<$len>::new_unchecked(patterns) })
+                }
+
+                /// Creates a new searcher without checking whether the V
+                /// extension is available or not.
+                ///
+                /// # Safety
+                ///
+                /// Callers must ensure that the V extension is available in
+                /// the current environment.
+                unsafe fn new_unchecked(patterns: &Arc<Patterns>) -> Searcher {
+                    let slim128 =
+                        generic::Slim::<V128, $len>::new(Arc::clone(patterns));
+                    let memory_usage = slim128.memory_usage();
+                    let minimum_len = slim128.minimum_len();
+                    let imp = Arc::new(SlimRvv { slim128 });
+                    Searcher { imp, memory_usage, minimum_len }
+                }
+            }
+
+            impl SearcherT for SlimRvv<$len> {
+                #[inline]
+                unsafe fn find(
+                    &self,
+                    start: *const u8,
+                    end: *const u8,
+                ) -> Option<Match> {
+                    // SAFETY: All obligations are passed to the caller. The
+                    // V extension being available is guaranteed statically by
+                    // the module's `cfg` (target_arch = "riscv64" and
+                    // riscv_v), which the caller only sets together with
+                    // `-C target-feature=+v`.
+                    self.slim128.find(start, end)
+                }
+            }
+        };
+    }
+
+    slim_rvv!(1);
+    slim_rvv!(2);
+    slim_rvv!(3);
+
+    impl SlimRvv<4> {
+        /// Creates a new searcher using "slim" Teddy with 128-bit vectors.
+        /// See `slim_rvv!` for the contract of the 1-3 byte variants; this
+        /// 4-byte variant is spelled out (rather than macro-generated)
+        /// because it uses a fused scan loop.
+        pub(super) fn new(patterns: &Arc<Patterns>) -> Option<Searcher> {
+            Some(unsafe { SlimRvv::<4>::new_unchecked(patterns) })
+        }
+
+        /// Creates a new searcher without checking whether the V extension
+        /// is available or not.
+        ///
+        /// # Safety
+        ///
+        /// Callers must ensure that the V extension is available in the
+        /// current environment.
+        unsafe fn new_unchecked(patterns: &Arc<Patterns>) -> Searcher {
+            let slim128 = generic::Slim::<V128, 4>::new(Arc::clone(patterns));
+            let memory_usage = slim128.memory_usage();
+            let minimum_len = slim128.minimum_len();
+            let imp = Arc::new(SlimRvv { slim128 });
+            Searcher { imp, memory_usage, minimum_len }
+        }
+
+        /// A fused-register fast path for the 4-byte slim Teddy scan (the
+        /// common case for literal-alternation regexes).
+        ///
+        /// The generic `Slim::<V128, 4>::find` reads 16-byte windows at
+        /// `start+3, start+19, ...` while the window set lasts, and then
+        /// (when the haystack length leaves residue) re-runs one final
+        /// window at `end-16` with fresh previous-candidate vectors. The
+        /// lane `j` of a window's candidate corresponds to a match starting
+        /// at `window-3+j`; the "shift_in" ops pull the bytes straddling
+        /// the window boundary from the previous window's candidates.
+        ///
+        /// This fused loop visits the identical window positions. On a
+        /// false-positive window it resumes at `window+16` with fresh
+        /// (all-ones) previous candidates, which only relaxes constraints
+        /// (extra verification, never a missed match).
+        ///
+        /// # Safety
+        ///
+        /// Same contract as `SearcherT::find`.
+        unsafe fn find_fused(
+            &self,
+            start: *const u8,
+            end: *const u8,
+        ) -> Option<Match> {
+            // minimum_len() = 19: below that, let the generic routine deal
+            // with the haystack (it also handles its own windowing).
+            if end.distance(start) < self.slim128.minimum_len() {
+                return self.slim128.find(start, end);
+            }
+            // Keep the per-position low/high nybble masks as 8 separate
+            // 16-entry tables (128 bytes total, laid out
+            // lo0..lo3, hi0..hi3). The fused scan preloads them into
+            // vector registers once and looks up with register-to-register
+            // vrgather.vv. (Merging these into four 256-entry byte-indexed
+            // tables gathered from memory with vluxei8.v would avoid the
+            // nybble split, but turns every lookup into a gather from
+            // memory instead of a register-only shuffle.)
+            let mut tables = [0u8; 128];
+            for i in 0..4 {
+                let (lo, hi) = self.slim128.mask_nybbles(i);
+                tables[16 * i..16 * (i + 1)].copy_from_slice(&lo.0);
+                tables[64 + 16 * i..64 + 16 * (i + 1)].copy_from_slice(&hi.0);
+            }
+            // Window grid: start+3, start+19, ..., while <= end-16. The
+            // window at `w` reads chunks [w-3, w+16) and reports candidate
+            // bits for matches starting at w-3+j (lane j).
+            let last = end.sub(16);
+            let mut cur = start.add(3);
+            // The last grid window that the fused scan processed (only
+            // meaningful when the scan exited without a hit).
+            let mut scanned_through: *const u8 = start;
+            // The winning candidate vector, written by the fused scan on
+            // each hit. Verifying it directly (verify_candidate) skips the
+            // generic per-op candidate recomputation, which is the
+            // memory-mediated slow path (24 V128 ops through stack slots
+            // per window).
+            let mut cand = [0u8; 16];
+            while cur <= last {
+                // SAFETY: cur <= end - 16 guarantees the 16-byte read is
+                // in-bounds, and cur >= start+3 guarantees the three
+                // preceding chunk reads are in-bounds. The V extension is
+                // guaranteed by the module cfg.
+                let hit = riscv64_rvv::teddy_slim4_scan(
+                    cur,
+                    last,
+                    tables.as_ptr(),
+                    cand.as_mut_ptr(),
+                );
+                let hit = match hit {
+                    Some(hit) => hit,
+                    None => {
+                        scanned_through = cur;
+                        break;
+                    }
+                };
+                // Verify the hit window directly from the candidate the
+                // scan just computed. The fused candidate has the same
+                // lane semantics as the generic one (fresh all-ones prevs
+                // are subsumed by the scan's own 4-chunk overlap reads).
+                // SAFETY: hit is a valid window pointer in the haystack,
+                // and hit-3 is readable (in-bounds by the scan contract).
+                let candv = V128(cand);
+                if let Some(m) =
+                    self.slim128.verify_candidate(hit.sub(3), end, candv)
+                {
+                    return Some(m);
+                }
+                // Resume after the false-positive window. All-ones prevs
+                // only widen candidates: extra verification at worst.
+                cur = hit.add(16);
+            }
+            // The generic loop ends with one final window at `end-16`
+            // with fresh prevs whenever the grid didn't land exactly on
+            // it. The fused scan returns after advancing past `limit`, so
+            // `scanned_through` is the position after the final grid
+            // window; the grid covered `last` iff it equals `last + 16`.
+            if scanned_through != last.add(16) {
+                // SAFETY: end-16 is a valid window (len >= minimum_len).
+                if let Some(m) = self.verify_window_generic(last, end) {
+                    return Some(m);
+                }
+            }
+            None
+        }
+
+        /// Verify a single window found by the fused scanner, mirroring
+        /// `Slim::<V128, 4>::find_one` but with fresh (all-ones) previous
+        /// candidates. Returns the first match in the window, if any.
+        ///
+        /// # Safety
+        ///
+        /// `cur` must be valid for a 16-byte read, and `end` must be the
+        /// end of the haystack.
+        unsafe fn verify_window_generic(
+            &self,
+            cur: *const u8,
+            end: *const u8,
+        ) -> Option<Match> {
+            let mut prev0 = V128([0xFF; 16]);
+            let mut prev1 = V128([0xFF; 16]);
+            let mut prev2 = V128([0xFF; 16]);
+            // SAFETY: delegates to the generic single-window routine.
+            self.slim128.find_one_in_window(
+                cur, end, &mut prev0, &mut prev1, &mut prev2,
+            )
+        }
+    }
+
+    impl SearcherT for SlimRvv<4> {
+        #[inline]
+        unsafe fn find(
+            &self,
+            start: *const u8,
+            end: *const u8,
+        ) -> Option<Match> {
+            // SAFETY: all obligations are the caller's, as in the macro.
+            self.find_fused(start, end)
+        }
+    }
 }

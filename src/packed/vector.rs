@@ -689,6 +689,450 @@ mod aarch64_neon {
     }
 }
 
+/// A 128-bit vector implementation for RISC-V using the RVV 1.0 vector
+/// extension ("V").
+///
+/// This implementation always uses a *fixed* 128-bit logical vector
+/// (`e8, m1, vl=16`). On hardware with VLEN=128 this maps directly onto one
+/// vector register. On hardware with a larger VLEN (e.g. 256), the same
+/// `vsetivli zero, 16, e8, m1` configuration still yields a 16-byte logical
+/// vector (a fractional LMUL register group), so the semantics are identical.
+/// VLEN is required to be at least 128 by the RVA20/RVA23 profiles.
+///
+/// Rust does not currently provide stable RVV intrinsics, so this uses inline
+/// assembly with explicitly named vector registers. Values cross the asm
+/// boundary through memory (stack slots), which the compiler allocates.
+///
+/// All Teddy indices are nybbles (0-15), so `vrgather` indices are always in
+/// range regardless of VLEN, which makes the lookup equivalent to the
+/// `pshufb`/`vqtbl1q` based ones. Note that the out-of-range contract is
+/// *not* the `pshufb` one: `vrgather` only zeroes indices at or above
+/// VLmax (VLEN/8), so on VLEN > 128 hardware an index in 16..VLmax reads
+/// whatever the upper part of the source register holds. Nothing here may
+/// rely on zeroing (see `shuffle_bytes`).
+#[cfg(all(target_arch = "riscv64", riscv_v, target_endian = "little"))]
+pub(super) mod riscv64_rvv {
+    use core::arch::asm;
+
+    use super::Vector;
+
+    /// A 128-bit vector held in a fixed-size array. The array is a stack
+    /// slot that inline assembly loads from/stores to via `vle8.v`/`vse8.v`.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct V128(pub(crate) [u8; 16]);
+
+    // NOTE: The canonical vector configuration used by every operation in
+    // this module is `vsetivli zero, 16, e8, m1, ta, ma` (16 lanes of 8
+    // bits, i.e. a 128-bit logical vector). It must be spelled out as a
+    // string literal at every use site because asm! requires literal
+    // templates (a const cannot be used).
+
+    impl Vector for V128 {
+        const BITS: usize = 128;
+        const BYTES: usize = 16;
+
+        #[inline(always)]
+        unsafe fn splat(byte: u8) -> V128 {
+            let mut out: [u8; 16] = [0; 16];
+            asm!(
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vmv.v.x v1, {byte}",
+                "vse8.v v1, ({out})",
+                byte = in(reg) byte,
+                out = in(reg) out.as_mut_ptr(),
+                options(nostack)
+            );
+            V128(out)
+        }
+
+        #[inline(always)]
+        unsafe fn load_unaligned(data: *const u8) -> V128 {
+            let mut out: [u8; 16] = [0; 16];
+            asm!(
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v1, ({data})",
+                "vse8.v v1, ({out})",
+                data = in(reg) data,
+                out = in(reg) out.as_mut_ptr(),
+                options(nostack)
+            );
+            V128(out)
+        }
+
+        #[inline(always)]
+        unsafe fn is_zero(self) -> bool {
+            let mut res: u8;
+            asm!(
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v1, ({self_})",
+                "vmv.v.i v2, 0",
+                "vredmaxu.vs v3, v1, v2",
+                "vmv.x.s {res}, v3",
+                self_ = in(reg) self.0.as_ptr(),
+                res = out(reg) res,
+                options(nostack, readonly)
+            );
+            res == 0
+        }
+
+        #[inline(always)]
+        unsafe fn cmpeq(self, vector2: Self) -> Self {
+            let mut out: [u8; 16] = [0; 16];
+            asm!(
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v1, ({a})",
+                "vle8.v v2, ({b})",
+                "vmseq.vv v0, v1, v2",
+                "vmv.v.i v4, -1",
+                "vmv.v.i v5, 0",
+                "vmerge.vvm v6, v5, v4, v0",
+                "vse8.v v6, ({out})",
+                a = in(reg) self.0.as_ptr(),
+                b = in(reg) vector2.0.as_ptr(),
+                out = in(reg) out.as_mut_ptr(),
+                options(nostack)
+            );
+            V128(out)
+        }
+
+        #[inline(always)]
+        unsafe fn and(self, vector2: Self) -> Self {
+            let mut out: [u8; 16] = [0; 16];
+            asm!(
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v1, ({a})",
+                "vle8.v v2, ({b})",
+                "vand.vv v3, v1, v2",
+                "vse8.v v3, ({out})",
+                a = in(reg) self.0.as_ptr(),
+                b = in(reg) vector2.0.as_ptr(),
+                out = in(reg) out.as_mut_ptr(),
+                options(nostack)
+            );
+            V128(out)
+        }
+
+        #[inline(always)]
+        unsafe fn or(self, vector2: Self) -> Self {
+            let mut out: [u8; 16] = [0; 16];
+            asm!(
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v1, ({a})",
+                "vle8.v v2, ({b})",
+                "vor.vv v3, v1, v2",
+                "vse8.v v3, ({out})",
+                a = in(reg) self.0.as_ptr(),
+                b = in(reg) vector2.0.as_ptr(),
+                out = in(reg) out.as_mut_ptr(),
+                options(nostack)
+            );
+            V128(out)
+        }
+
+        #[inline(always)]
+        unsafe fn shift_8bit_lane_right<const BITS: i32>(self) -> Self {
+            debug_assert!(BITS <= 7);
+            // Teddy only ever instantiates this with BITS=4 (nybble
+            // extraction). Rust's asm! cannot interpolate const generic
+            // parameters as instruction immediates, so we dispatch on the
+            // few compile-time-known values.
+            let mut out: [u8; 16] = [0; 16];
+            match BITS {
+                1 => asm!(
+                    "vsetivli zero, 16, e8, m1, ta, ma",
+                    "vle8.v v1, ({a})",
+                    "vsrl.vi v2, v1, 1",
+                    "vse8.v v2, ({out})",
+                    a = in(reg) self.0.as_ptr(),
+                    out = in(reg) out.as_mut_ptr(),
+                    options(nostack)
+                ),
+                2 => asm!(
+                    "vsetivli zero, 16, e8, m1, ta, ma",
+                    "vle8.v v1, ({a})",
+                    "vsrl.vi v2, v1, 2",
+                    "vse8.v v2, ({out})",
+                    a = in(reg) self.0.as_ptr(),
+                    out = in(reg) out.as_mut_ptr(),
+                    options(nostack)
+                ),
+                4 => asm!(
+                    "vsetivli zero, 16, e8, m1, ta, ma",
+                    "vle8.v v1, ({a})",
+                    "vsrl.vi v2, v1, 4",
+                    "vse8.v v2, ({out})",
+                    a = in(reg) self.0.as_ptr(),
+                    out = in(reg) out.as_mut_ptr(),
+                    options(nostack)
+                ),
+                _ => unimplemented!("unsupported 8-bit lane shift"),
+            }
+            V128(out)
+        }
+
+        #[inline(always)]
+        unsafe fn shift_in_one_byte(self, vector2: Self) -> Self {
+            shift_in_bytes::<1>(self, vector2)
+        }
+
+        #[inline(always)]
+        unsafe fn shift_in_two_bytes(self, vector2: Self) -> Self {
+            shift_in_bytes::<2>(self, vector2)
+        }
+
+        #[inline(always)]
+        unsafe fn shift_in_three_bytes(self, vector2: Self) -> Self {
+            shift_in_bytes::<3>(self, vector2)
+        }
+
+        #[inline(always)]
+        unsafe fn shuffle_bytes(self, indices: Self) -> Self {
+            // SAFETY contract: every index lane must be < 16. Callers satisfy
+            // this (members4 masks with 0xF; the fused scan uses vand.vi 15
+            // and vsrl.vi 4). Out-of-range behavior is hardware-dependent,
+            // NOT the pshufb zeroing rule: vrgather only zeroes indices
+            // >= VLmax (VLEN/8), so on VLEN=256 hardware indices 16..31
+            // read the uninitialized upper half of the source register.
+            let mut out: [u8; 16] = [0; 16];
+            asm!(
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v1, ({a})",
+                "vle8.v v2, ({b})",
+                "vrgather.vv v3, v1, v2",
+                "vse8.v v3, ({out})",
+                a = in(reg) self.0.as_ptr(),
+                b = in(reg) indices.0.as_ptr(),
+                out = in(reg) out.as_mut_ptr(),
+                options(nostack)
+            );
+            V128(out)
+        }
+
+        #[inline(always)]
+        unsafe fn for_each_64bit_lane<T>(
+            self,
+            mut f: impl FnMut(usize, u64) -> Option<T>,
+        ) -> Option<T> {
+            // The 16-byte array is exactly two little-endian u64 lanes.
+            // Reading them as scalars is equivalent to the NEON
+            // implementation's vgetq_lane_u64 approach.
+            let lanes: [u64; 2] = core::mem::transmute(self.0);
+            if let Some(t) = f(0, lanes[0]) {
+                return Some(t);
+            }
+            if let Some(t) = f(1, lanes[1]) {
+                return Some(t);
+            }
+            None
+        }
+    }
+
+    /// shift_in_N(self=cur, prev): out[i] = i>=N ? cur[i-N] : prev[16-N+i].
+    ///
+    /// Composition (per the RVV 1.0 semantics of `vslideup`/`vslidedown`):
+    ///   hi = vslidedown.vi prev, 16-N   (hi[0..N) = prev tail bytes)
+    ///   out = vslideup.vi hi, cur, N    (writes cur[0..16-N) at out[N..16))
+    #[inline(always)]
+    unsafe fn shift_in_bytes<const N: usize>(cur: V128, prev: V128) -> V128 {
+        let mut out: [u8; 16] = [0; 16];
+        // The match arms give compile-time immediates for vslide*.vi.
+        match N {
+            1 => asm!(
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v1, ({prev})",
+                "vle8.v v2, ({cur})",
+                "vslidedown.vi v3, v1, 15",
+                "vslideup.vi v3, v2, 1",
+                "vse8.v v3, ({out})",
+                prev = in(reg) prev.0.as_ptr(),
+                cur = in(reg) cur.0.as_ptr(),
+                out = in(reg) out.as_mut_ptr(),
+                options(nostack)
+            ),
+            2 => asm!(
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v1, ({prev})",
+                "vle8.v v2, ({cur})",
+                "vslidedown.vi v3, v1, 14",
+                "vslideup.vi v3, v2, 2",
+                "vse8.v v3, ({out})",
+                prev = in(reg) prev.0.as_ptr(),
+                cur = in(reg) cur.0.as_ptr(),
+                out = in(reg) out.as_mut_ptr(),
+                options(nostack)
+            ),
+            3 => asm!(
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vle8.v v1, ({prev})",
+                "vle8.v v2, ({cur})",
+                "vslidedown.vi v3, v1, 13",
+                "vslideup.vi v3, v2, 3",
+                "vse8.v v3, ({out})",
+                prev = in(reg) prev.0.as_ptr(),
+                cur = in(reg) cur.0.as_ptr(),
+                out = in(reg) out.as_mut_ptr(),
+                options(nostack)
+            ),
+            _ => unreachable!("Teddy only shifts in 1, 2 or 3 bytes"),
+        }
+        V128(out)
+    }
+
+    /// A fused-register scan for 4-byte slim Teddy on riscv64 RVV.
+    ///
+    /// The scan walks 16-byte windows at `at, at+16, ...` while
+    /// `at <= limit`, and returns the first window position with a
+    /// non-zero candidate vector (or `None` if there is no such window).
+    /// On a hit, the 16-byte candidate vector is also stored to
+    /// `cand_out` so the caller can verify the window without recomputing
+    /// the candidate through the (memory-mediated) generic per-op path.
+    /// The candidate's lane j bitset corresponds to a match starting at
+    /// `window - 3 + j`, matching the generic `Slim::candidate` semantics.
+    ///
+    /// Per byte position i, the candidate is
+    /// `lo_i[b & 0xF] & hi_i[b >> 4]` for the byte `b` at that position,
+    /// combined across the 4 positions and the 4 chunk offsets (the chunk
+    /// loads at `cur-3..cur` replace the generic shift-in carry logic).
+    ///
+    /// The 8 per-position nybble tables (lo0..lo3, hi0..hi3, 16 bytes
+    /// each, 128 bytes total) are preloaded into vector registers v8-v15
+    /// once, and every lookup is a register-to-register `vrgather.vv`.
+    /// (Gathering 256-entry byte-indexed tables from memory with
+    /// `vluxei8.v` instead would avoid the nybble split, but turns every
+    /// lookup into a gather from memory instead of a register-only
+    /// shuffle.)
+    ///
+    /// # Safety
+    ///
+    /// - `at` must be at least 3 bytes past the start of the readable
+    ///   haystack region (windows read `[at-3, at+16)`), and every window
+    ///   position `w` with `at <= w <= limit` must be readable for 16
+    ///   bytes.
+    /// - `tables` must point to 128 bytes laid out as
+    ///   `lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3` (16 bytes each).
+    /// - The V extension must be available.
+    #[inline(always)]
+    pub(crate) unsafe fn teddy_slim4_scan(
+        at: *const u8,
+        limit: *const u8,
+        tables: *const u8,
+        cand_out: *mut u8,
+    ) -> Option<*const u8> {
+        let mut hit: *const u8;
+        asm!(
+            // v1..v4   = haystack chunks cur-3..cur (nybble index sources)
+            // v5,v6,v7,v28 = lo/hi nybble index temps
+            // v8..v15  = tables lo0..lo3 (v8-v11), hi0..hi3 (v12-v15),
+            //            preloaded once and kept register-resident
+            // v16-v25, v27 = per-position lookup results
+            // v21-v23  = candidate AND tree
+            // v30, v31 = reduction scratch
+            "vsetivli zero, 16, e8, m1, ta, ma",
+            // preload the 8 nybble tables (128 bytes at {tb})
+            "mv {t2}, {tb}",
+            "vle8.v v8,  ({t2})",
+            "addi {t2}, {t2}, 16",
+            "vle8.v v9,  ({t2})",
+            "addi {t2}, {t2}, 16",
+            "vle8.v v10, ({t2})",
+            "addi {t2}, {t2}, 16",
+            "vle8.v v11, ({t2})",
+            "addi {t2}, {t2}, 16",
+            "vle8.v v12, ({t2})",
+            "addi {t2}, {t2}, 16",
+            "vle8.v v13, ({t2})",
+            "addi {t2}, {t2}, 16",
+            "vle8.v v14, ({t2})",
+            "addi {t2}, {t2}, 16",
+            "vle8.v v15, ({t2})",
+            // window loop: one window per iteration, while cur <= limit
+            "2:",
+            "bleu {cur}, {limit}, 5f",
+            "j 6f", // no window left
+            "5:",
+            // ---- window at {cur}: chunks v1..v4 = bytes cur-3..cur ----
+            "addi {t}, {cur}, -3",
+            "vle8.v v1, ({t})",
+            "addi {t}, {cur}, -2",
+            "vle8.v v2, ({t})",
+            "addi {t}, {cur}, -1",
+            "vle8.v v3, ({t})",
+            "vle8.v v4, ({cur})",
+            // nybble indices for the first two chunks
+            "vand.vi v5, v1, 15",  // lo idx, pos 0
+            "vsrl.vi v6, v1, 4",   // hi idx, pos 0
+            "vand.vi v7, v2, 15",  // lo idx, pos 1
+            "vsrl.vi v28, v2, 4",  // hi idx, pos 1
+            // lookups for positions 0 and 1 (all gathers independent)
+            "vrgather.vv v16, v8, v5",   // lo0[chunk0 & 0xF]
+            "vrgather.vv v17, v12, v6",  // hi0[chunk0 >> 4]
+            "vrgather.vv v18, v9, v7",   // lo1[chunk1 & 0xF]
+            "vrgather.vv v19, v13, v28", // hi1[chunk1 >> 4]
+            // nybble indices for the last two chunks
+            "vand.vi v5, v3, 15",  // lo idx, pos 2
+            "vsrl.vi v6, v3, 4",   // hi idx, pos 2
+            "vand.vi v7, v4, 15",  // lo idx, pos 3
+            "vsrl.vi v28, v4, 4",  // hi idx, pos 3
+            // lookups for positions 2 and 3
+            "vrgather.vv v20, v10, v5",  // lo2[chunk2 & 0xF]
+            "vrgather.vv v24, v14, v6",  // hi2[chunk2 >> 4]
+            "vrgather.vv v25, v11, v7",  // lo3[chunk3 & 0xF]
+            "vrgather.vv v27, v15, v28", // hi3[chunk3 >> 4]
+            // AND tree over the 4 position candidates
+            "vand.vv v21, v16, v17",
+            "vand.vv v22, v18, v19",
+            "vand.vv v23, v20, v24",
+            "vand.vv v16, v25, v27",
+            "vand.vv v21, v21, v22",
+            "vand.vv v23, v23, v16",
+            "vand.vv v21, v21, v23",
+            // any candidate in this window?
+            "vmv.v.i v31, 0",
+            "vredmaxu.vs v30, v21, v31",
+            "vmv.x.s {res}, v30",
+            "bnez {res}, 3f",
+            "addi {cur}, {cur}, 16",
+            "j 2b",
+            "6:",
+            "mv {hit}, zero",
+            "j 4f",
+            "3:",
+            // Store the winning candidate vector for the fused verify:
+            // the caller verifies this exact window with the same lane
+            // semantics as the generic candidate (lane j = match starting
+            // at window-3+j), so it can skip recomputing the candidate
+            // with the (memory-mediated) generic per-op path.
+            "vse8.v v21, ({cand})",
+            "mv {hit}, {cur}",
+            "4:",
+            tb = in(reg) tables,
+            cur = in(reg) at,
+            limit = in(reg) limit,
+            cand = in(reg) cand_out,
+            hit = out(reg) hit,
+            res = out(reg) _,
+            t = out(reg) _,
+            t2 = out(reg) _,
+            lateout("v1") _, lateout("v2") _, lateout("v3") _,
+            lateout("v4") _, lateout("v5") _, lateout("v6") _,
+            lateout("v7") _, lateout("v8") _, lateout("v9") _,
+            lateout("v10") _, lateout("v11") _, lateout("v12") _,
+            lateout("v13") _, lateout("v14") _, lateout("v15") _,
+            lateout("v16") _, lateout("v17") _, lateout("v18") _,
+            lateout("v19") _, lateout("v20") _, lateout("v21") _,
+            lateout("v22") _, lateout("v23") _, lateout("v24") _,
+            lateout("v25") _, lateout("v27") _, lateout("v28") _,
+            lateout("v30") _, lateout("v31") _,
+            options(nostack)
+        );
+        if hit.is_null() {
+            None
+        } else {
+            Some(hit)
+        }
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64", target_feature = "sse2"))]
 mod tests_x86_64_ssse3 {
     use core::arch::x86_64::*;
@@ -1753,5 +2197,168 @@ mod tests_aarch64_neon {
             assert_eq!(lanes, [0x0807060504030201, 0x100F0E0D0C0B0A09],);
         }
         unsafe { test() }
+    }
+}
+
+/// Unit tests for the RISC-V RVV 128-bit vector implementation, mirroring
+/// the x86-64 SSSE3 and aarch64 NEON test suites operation by operation.
+#[cfg(all(test, target_arch = "riscv64", riscv_v, target_endian = "little"))]
+mod tests_riscv64_rvv {
+    use super::riscv64_rvv::V128;
+    use super::Vector;
+
+    fn load(bytes: [u8; 16]) -> V128 {
+        unsafe { V128::load_unaligned(bytes.as_ptr()) }
+    }
+
+    #[test]
+    fn vector_splat() {
+        assert_eq!(
+            unsafe { V128::splat(0xAF) }.0,
+            [
+                0xAF, 0xAF, 0xAF, 0xAF, 0xAF, 0xAF, 0xAF, 0xAF, 0xAF, 0xAF,
+                0xAF, 0xAF, 0xAF, 0xAF, 0xAF, 0xAF
+            ]
+        );
+        // Also check the very first vector op ever executed in a process:
+        // vl starts at 0 before any vsetivli, so an op that failed to set
+        // vl first would write nothing.
+        assert_eq!(unsafe { V128::splat(0x01) }.0, [1u8; 16]);
+    }
+
+    #[test]
+    fn vector_is_zero() {
+        let v = load([0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(!unsafe { v.is_zero() });
+        let v = load([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(unsafe { v.is_zero() });
+    }
+
+    #[test]
+    fn vector_cmpeq() {
+        let v1 = load([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1]);
+        let v2 = load([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(
+            unsafe { v1.cmpeq(v2) }.0,
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF]
+        );
+    }
+
+    #[test]
+    fn vector_and() {
+        let v1 = load([0, 0, 0, 0, 0, 0b1001, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let v2 = load([0, 0, 0, 0, 0, 0b1010, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            unsafe { v1.and(v2) }.0,
+            [0, 0, 0, 0, 0, 0b1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn vector_or() {
+        let v1 = load([0, 0, 0, 0, 0, 0b1001, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let v2 = load([0, 0, 0, 0, 0, 0b1010, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            unsafe { v1.or(v2) }.0,
+            [0, 0, 0, 0, 0, 0b1011, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn vector_shift_8bit_lane_right() {
+        let v =
+            load([0, 0, 0, 0, 0b1011, 0b0101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            unsafe { v.shift_8bit_lane_right::<2>() }.0,
+            [0, 0, 0, 0, 0b0010, 0b0001, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            unsafe { v.shift_8bit_lane_right::<4>() }.0,
+            [0, 0, 0, 0, 0, 0b0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn vector_shift_in_one_byte() {
+        let v1 = load([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let v2 = load([
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]);
+        assert_eq!(
+            unsafe { v1.shift_in_one_byte(v2) }.0,
+            [32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        );
+    }
+
+    #[test]
+    fn vector_shift_in_two_bytes() {
+        let v1 = load([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let v2 = load([
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]);
+        assert_eq!(
+            unsafe { v1.shift_in_two_bytes(v2) }.0,
+            [31, 32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        );
+    }
+
+    #[test]
+    fn vector_shift_in_three_bytes() {
+        let v1 = load([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let v2 = load([
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]);
+        assert_eq!(
+            unsafe { v1.shift_in_three_bytes(v2) }.0,
+            [30, 31, 32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        );
+    }
+
+    #[test]
+    fn vector_shuffle_bytes() {
+        let v1 = load([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let v2 = load([0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12]);
+        assert_eq!(
+            unsafe { v1.shuffle_bytes(v2) }.0,
+            [1, 1, 1, 1, 5, 5, 5, 5, 9, 9, 9, 9, 13, 13, 13, 13],
+        );
+    }
+
+    #[test]
+    fn vector_shuffle_bytes_nybble_indices() {
+        // Teddy only ever feeds nybble indices (0-15) to shuffle_bytes:
+        // members4 masks with 0xF, and the fused scan uses vand.vi 15 /
+        // vsrl.vi 4 (a byte >> 4 is at most 0xF). This test pins that
+        // in-range behavior.
+        //
+        // N.B. out-of-range indices (>= VLEN/8) do NOT reliably zero:
+        // vrgather.vv only zeroes indices >= VLmax. When VLEN > 128 a
+        // 16-element vsetivli leaves the upper part of the source
+        // register as uninitialized residue, which an index of 16..31
+        // (with VLEN=256) happily reads. (x86 pshufb zeroes on high-bit
+        // indices; that part of the contract is NOT provided here, and
+        // Teddy never relies on it.)
+        let v1 = load([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let v2 = load([0, 1, 0, 3, 4, 4, 4, 4, 8, 8, 8, 8, 12, 15, 12, 12]);
+        assert_eq!(
+            unsafe { v1.shuffle_bytes(v2) }.0,
+            [1, 2, 1, 4, 5, 5, 5, 5, 9, 9, 9, 9, 13, 16, 13, 13],
+        );
+    }
+
+    #[test]
+    fn vector_for_each_64bit_lane() {
+        let v = load([
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+            0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+        ]);
+        let mut lanes = [0u64; 2];
+        unsafe {
+            v.for_each_64bit_lane(|i, lane| {
+                lanes[i] = lane;
+                None::<()>
+            })
+        };
+        assert_eq!(lanes, [0x0807060504030201, 0x100F0E0D0C0B0A09],);
     }
 }

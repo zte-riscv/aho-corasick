@@ -389,11 +389,12 @@ macro_rules! testconfig {
                 let searcher = match builder.build() {
                     Some(searcher) => searcher,
                     None => {
-                        // For x86-64 and aarch64, not building a searcher is
-                        // probably a bug, so be loud.
+                        // For x86-64, aarch64 and riscv64, not building a
+                        // searcher is probably a bug, so be loud.
                         if cfg!(any(
                             target_arch = "x86_64",
-                            target_arch = "aarch64"
+                            target_arch = "aarch64",
+                            all(target_arch = "riscv64", riscv_v)
                         )) {
                             panic!("failed to build packed searcher")
                         }
