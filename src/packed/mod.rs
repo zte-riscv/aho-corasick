@@ -42,6 +42,7 @@ assert_eq!(vec![PatternID::ZERO], matches);
 # Some(()) }
 # if cfg!(all(feature = "std", any(
 #     target_arch = "x86_64", target_arch = "aarch64",
+#     all(target_arch = "riscv64", riscv_v),
 # ))) {
 #     example().unwrap()
 # } else {
@@ -70,6 +71,7 @@ assert_eq!(vec![PatternID::must(1)], matches);
 # Some(()) }
 # if cfg!(all(feature = "std", any(
 #     target_arch = "x86_64", target_arch = "aarch64",
+#     all(target_arch = "riscv64", riscv_v),
 # ))) {
 #     example().unwrap()
 # } else {
@@ -99,13 +101,27 @@ implementation detail, here are some common reasons:
   so, but this limit may fluctuate based on available CPU features.
 * The available packed algorithms require CPU features that aren't available.
   For example, currently, this crate only provides packed algorithms for
-  `x86_64` and `aarch64`. Therefore, constructing a packed searcher on any
-  other target will always fail.
+  `x86_64`, `aarch64` and (with `riscv_v` at compile time, see below)
+  `riscv64`. Therefore, constructing a packed searcher on any other target
+  will always fail.
 * Zero patterns were given, or one of the patterns given was empty. Packed
   searchers require at least one pattern and that all patterns are non-empty.
 * Something else about the nature of the patterns (typically based on
   heuristics) suggests that a packed searcher would perform very poorly, so
   no searcher is built.
+
+On `riscv64`, the packed algorithms need the `V` (vector) extension, and are
+only compiled in when both of these are given at compile time:
+
+```ignore
+RUSTFLAGS="--cfg riscv_v -C target-feature=+v"
+```
+
+The `-C target-feature=+v` flag lets the assembler accept vector instructions,
+and `--cfg riscv_v` turns the `riscv64` support on. Without `riscv_v`, building
+a packed searcher on `riscv64` fails just like on any other unsupported target.
+This is a compile-time switch and not a runtime check: code built with it
+requires a CPU with the `V` extension.
 */
 
 pub use crate::packed::api::{Builder, Config, FindIter, MatchKind, Searcher};

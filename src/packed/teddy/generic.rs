@@ -94,6 +94,42 @@ impl<V: Vector, const BYTES: usize> Slim<V, BYTES> {
     pub(crate) fn minimum_len(&self) -> usize {
         V::BYTES + (BYTES - 1)
     }
+
+    /// Returns the low and high nybble masks for the byte position `i`.
+    ///
+    /// This is used by the fused RISC-V RVV search loop, which needs the raw
+    /// mask bytes in order to hoist mask loads out of its inner loop.
+    #[inline(always)]
+    pub(crate) fn mask_nybbles(&self, i: usize) -> (V, V) {
+        (self.masks[i].lo, self.masks[i].hi)
+    }
+
+    /// Runs the verification routine on the candidate found at the chunk
+    /// beginning at `at`. That is, `at` should correspond to the chunk at
+    /// which the candidate was found, and *not* where the candidate says a
+    /// match might begin.
+    ///
+    /// This is used by architecture-specific search loops (the RISC-V RVV
+    /// one) that compute their candidate outside of `find_one`.
+    ///
+    /// # Safety
+    ///
+    /// Callers must ensure that this is okay to call in the current target
+    /// for the current CPU.
+    ///
+    /// The given pointers must be valid to read from. Moreover, `candidate`
+    /// must have been computed for the chunk at `at`, i.e., its `j`th lane
+    /// must be the bucket bitset for the byte at `at + j`. Otherwise the
+    /// bucket patterns are compared against unrelated haystack bytes.
+    #[inline(always)]
+    pub(crate) unsafe fn verify_candidate(
+        &self,
+        at: *const u8,
+        end: *const u8,
+        candidate: V,
+    ) -> Option<Match> {
+        self.teddy.verify(at, end, candidate)
+    }
 }
 
 impl<V: Vector> Slim<V, 1> {
@@ -355,6 +391,28 @@ impl<V: Vector> Slim<V, 4> {
             }
         }
         None
+    }
+
+    /// Runs `find_one` on a single window, for use by the
+    /// architecture-specific 4-byte search loop (the RISC-V RVV one) when it
+    /// needs to check a window outside of its main scan.
+    ///
+    /// # Safety
+    ///
+    /// Same contract as `find_one`. In particular, `cur` must be valid for a
+    /// `V::BYTES`-byte read, and the caller controls the previous candidate
+    /// vectors: pass freshly splatted `0xFF` vectors to check `cur` as a
+    /// standalone window.
+    #[inline(always)]
+    pub(crate) unsafe fn find_one_in_window(
+        &self,
+        cur: *const u8,
+        end: *const u8,
+        prev0: &mut V,
+        prev1: &mut V,
+        prev2: &mut V,
+    ) -> Option<Match> {
+        self.find_one(cur, end, prev0, prev1, prev2)
     }
 
     /// See Slim<V, 1>::candidate.

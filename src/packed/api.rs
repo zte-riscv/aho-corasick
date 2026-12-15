@@ -77,6 +77,7 @@ impl Default for MatchKind {
 /// # Some(()) }
 /// # if cfg!(all(feature = "std", any(
 /// #     target_arch = "x86_64", target_arch = "aarch64",
+/// #     all(target_arch = "riscv64", riscv_v),
 /// # ))) {
 /// #     example().unwrap()
 /// # } else {
@@ -222,6 +223,7 @@ impl Config {
 /// # Some(()) }
 /// # if cfg!(all(feature = "std", any(
 /// #     target_arch = "x86_64", target_arch = "aarch64",
+/// #     all(target_arch = "riscv64", riscv_v),
 /// # ))) {
 /// #     example().unwrap()
 /// # } else {
@@ -386,6 +388,7 @@ impl Default for Builder {
 /// # Some(()) }
 /// # if cfg!(all(feature = "std", any(
 /// #     target_arch = "x86_64", target_arch = "aarch64",
+/// #     all(target_arch = "riscv64", riscv_v),
 /// # ))) {
 /// #     example().unwrap()
 /// # } else {
@@ -431,6 +434,7 @@ impl Searcher {
     /// # Some(()) }
     /// # if cfg!(all(feature = "std", any(
     /// #     target_arch = "x86_64", target_arch = "aarch64",
+    /// #     all(target_arch = "riscv64", riscv_v),
     /// # ))) {
     /// #     example().unwrap()
     /// # } else {
@@ -481,6 +485,7 @@ impl Searcher {
     /// # Some(()) }
     /// # if cfg!(all(feature = "std", any(
     /// #     target_arch = "x86_64", target_arch = "aarch64",
+    /// #     all(target_arch = "riscv64", riscv_v),
     /// # ))) {
     /// #     example().unwrap()
     /// # } else {
@@ -519,6 +524,7 @@ impl Searcher {
     /// # Some(()) }
     /// # if cfg!(all(feature = "std", any(
     /// #     target_arch = "x86_64", target_arch = "aarch64",
+    /// #     all(target_arch = "riscv64", riscv_v),
     /// # ))) {
     /// #     example().unwrap()
     /// # } else {
@@ -570,6 +576,7 @@ impl Searcher {
     /// # Some(()) }
     /// # if cfg!(all(feature = "std", any(
     /// #     target_arch = "x86_64", target_arch = "aarch64",
+    /// #     all(target_arch = "riscv64", riscv_v),
     /// # ))) {
     /// #     example().unwrap()
     /// # } else {
@@ -602,6 +609,7 @@ impl Searcher {
     /// # Some(()) }
     /// # if cfg!(all(feature = "std", any(
     /// #     target_arch = "x86_64", target_arch = "aarch64",
+    /// #     all(target_arch = "riscv64", riscv_v),
     /// # ))) {
     /// #     example().unwrap()
     /// # } else {
